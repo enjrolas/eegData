@@ -157,4 +157,21 @@ def analysis(request, id):
     "figures": figures,
     }
   return render(request, "Trial/analysis.html", context)
-  
+
+
+def analysis_status(request, id):
+  """Background-analysis progress for the admin info bar (polled every few seconds)."""
+  from Analysis.runner import job_status
+  from Analysis.summary import status_of
+  trial=Trial.objects.get(pk=id)
+  j=job_status(trial.pk)
+  data={"trial": trial.pk, "active": bool(j)}
+  if j:
+    data.update({"state": j["state"], "eta": j["eta"], "now": j["now"], "est_s": j["est_s"],
+                 "started_at": j.get("started_at"), "queued_at": j.get("queued_at"),
+                 "overdue": j.get("overdue", False)})
+  else:
+    cls, label=status_of(trial)
+    data.update({"status": label, "error": trial.analysisError})
+  return JsonResponse(data)
+

@@ -108,6 +108,13 @@
         <option value="1000">1000 &mu;V</option>
       </select>
     </div>
+    <div title="Zero-phase notch filter at the mains frequency and its harmonics below Nyquist (applied in the browser; the EDF is not changed)">
+      <label style="color:#ddd; margin-right:2px;"><input type="checkbox" id="notch-on" checked> Mains filter</label>
+      <select id="notch-freq">
+        <option value="60" selected>60 Hz</option>
+        <option value="50">50 Hz</option>
+      </select>
+    </div>
     <button class="nav" id="btn-start" title="Go to start">&laquo;</button>
     <button class="nav" id="btn-prev" title="Previous page">&lsaquo;</button>
     <span id="time-display" style="font-size:13px; min-width:200px; text-align:center;">0.00 – 10.00 s</span>
@@ -168,6 +175,49 @@
 
   let signalStore = {};
   let traceOffsets = {};
+
+  // ── Mains (50/60 Hz) notch ────────────────────────────────────
+  let notchOn = true, notchFreq = 60;
+  try {
+    const saved = JSON.parse(localStorage.getItem('edfviewer-notch') || 'null');
+    if (saved) { notchOn = !!saved.on; notchFreq = saved.freq === 50 ? 50 : 60; }
+  } catch (e) {}
+  const notchCache = new Map();   // trace key -> {src, freq, out}
+
+  // RBJ biquad notch, run forward then backward (zero phase, like filtfilt).
+  // The first sample is subtracted first so the filter does not ring at the start.
+  function notchOnce(x, fs, f0, Q) {
+    const w0 = 2 * Math.PI * f0 / fs, alpha = Math.sin(w0) / (2 * Q), c = Math.cos(w0);
+    const a0 = 1 + alpha;
+    const b0 = 1 / a0, b1 = -2 * c / a0, b2 = 1 / a0, a1 = -2 * c / a0, a2 = (1 - alpha) / a0;
+    const n = x.length, y = new Float64Array(n);
+    const pass = (inp, out, from, to, step) => {
+      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+      for (let i = from; i !== to; i += step) {
+        const v = inp[i];
+        const r = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1; x1 = v; y2 = y1; y1 = r; out[i] = r;
+      }
+    };
+    const x0 = n ? x[0] : 0, tmp = new Float64Array(n);
+    for (let i = 0; i < n; i++) tmp[i] = x[i] - x0;
+    pass(tmp, y, 0, n, 1);
+    const yEnd = n ? y[n - 1] : 0;
+    for (let i = 0; i < n; i++) tmp[i] = y[i] - yEnd;
+    pass(tmp, y, n - 1, -1, -1);
+    for (let i = 0; i < n; i++) y[i] += x0 + yEnd;
+    return y;
+  }
+
+  function applyNotch(key, data, fs) {
+    if (!notchOn || !data.length) return data;
+    const hit = notchCache.get(key);
+    if (hit && hit.src === data && hit.freq === notchFreq) return hit.out;
+    let y = data;
+    for (let f = notchFreq; f < 0.95 * fs / 2; f += notchFreq) y = notchOnce(y, fs, f, 30);
+    notchCache.set(key, { src: data, freq: notchFreq, out: y });
+    return y;
+  }
 
   const canvas = document.getElementById('edf-canvas');
   const ctx = canvas.getContext('2d');
@@ -291,16 +341,20 @@
     const traces = [];
     selectedChannels.forEach(idx => {
       const sig = signalStore[String(idx)];
-      if (sig) traces.push({ key: `raw:${idx}`, data: sig.data, sampleRate: sig.sampleRate, label: sig.label, type: 'raw', idx });
+      if (sig) traces.push({ key: `raw:${idx}`, data: applyNotch(`raw:${idx}`, sig.data, sig.sampleRate), sampleRate: sig.sampleRate, label: sig.label, type: 'raw', idx });
     });
     diffChannels.forEach((d, i) => {
       const sigA = signalStore[String(d.a)];
       const sigB = signalStore[String(d.b)];
       if (sigA && sigB) {
-        const len = Math.min(sigA.data.length, sigB.data.length);
-        const diffData = new Float64Array(len);
-        for (let j = 0; j < len; j++) diffData[j] = sigA.data[j] - sigB.data[j];
-        traces.push({ key: `diff:${i}`, data: diffData, sampleRate: sigA.sampleRate, label: d.label, type: 'diff', diffIdx: i });
+        // cache the difference so the notch cache can recognise it between redraws
+        if (!d._cache || d._cache.a !== sigA.data || d._cache.b !== sigB.data) {
+          const len = Math.min(sigA.data.length, sigB.data.length);
+          const diffData = new Float64Array(len);
+          for (let j = 0; j < len; j++) diffData[j] = sigA.data[j] - sigB.data[j];
+          d._cache = { a: sigA.data, b: sigB.data, out: diffData };
+        }
+        traces.push({ key: `diff:${i}`, data: applyNotch(`diff:${d.a}-${d.b}`, d._cache.out, sigA.sampleRate), sampleRate: sigA.sampleRate, label: d.label, type: 'diff', diffIdx: i });
       }
     });
     return traces;
@@ -483,6 +537,16 @@
   document.getElementById('btn-end').addEventListener('click', () => setView(duration - windowLength, windowLength));
   document.getElementById('btn-prev').addEventListener('click', () => setView(startTime - windowLength, windowLength));
   document.getElementById('btn-next').addEventListener('click', () => setView(startTime + windowLength, windowLength));
+
+  const notchBox = document.getElementById('notch-on'), notchSel = document.getElementById('notch-freq');
+  notchBox.checked = notchOn; notchSel.value = String(notchFreq); notchSel.disabled = !notchOn;
+  function onNotchChange() {
+    notchOn = notchBox.checked; notchFreq = Number(notchSel.value); notchSel.disabled = !notchOn;
+    try { localStorage.setItem('edfviewer-notch', JSON.stringify({ on: notchOn, freq: notchFreq })); } catch (e) {}
+    drawTraces();
+  }
+  notchBox.addEventListener('change', onNotchChange);
+  notchSel.addEventListener('change', onNotchChange);
 
   document.getElementById('amplitude').addEventListener('change', (e) => {
     amplitude = parseFloat(e.target.value);

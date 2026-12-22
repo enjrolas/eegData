@@ -80,6 +80,34 @@
   .eeg-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-weight: 700; font-size: 12px; color: #fff; white-space: nowrap; }
   .eeg-good { background: var(--eeg-good); } .eeg-warn { background: var(--eeg-warn); }
   .eeg-bad { background: var(--eeg-bad); } .eeg-muted { background: var(--eeg-muted); }
+  .eeg-run { background: var(--eeg-trace); }
+
+  /* background-analysis info bar (Trial/admin.py progress_bar) */
+  .eeg-jobbar { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 1000;
+                width: min(760px, calc(100vw - 32px)); box-sizing: border-box;
+                display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+                padding: 12px 44px 16px 16px; border-radius: 10px; overflow: hidden;
+                background: var(--eeg-sheet); color: var(--body-fg);
+                border: 1.5px solid var(--eeg-trace); border-left-width: 6px;
+                box-shadow: 0 6px 24px rgba(0,0,0,.18); font-size: 15px; line-height: 1.4; }
+  .eeg-jobbar.eeg-hidden { display: none; }
+  .eeg-jobbar.eeg-queued { border-color: var(--eeg-muted); }
+  .eeg-jobbar.eeg-finished { border-color: var(--eeg-good); }
+  .eeg-jobbar.eeg-failed { border-color: var(--eeg-bad); }
+  .eeg-jobtext { flex: 1; min-width: 0; }
+  .eeg-jobclose { position: absolute; top: 6px; right: 8px; background: none; border: 0; cursor: pointer;
+                  font-size: 22px; line-height: 1; color: var(--eeg-muted); padding: 4px 8px; }
+  .eeg-jobclose:hover { color: var(--body-fg); }
+  .eeg-jobtrack { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: var(--eeg-line); }
+  .eeg-jobfill { display: block; height: 100%; width: 0; background: var(--eeg-trace); transition: width 1s linear; }
+  .eeg-finished .eeg-jobfill { background: var(--eeg-good); }
+  .eeg-failed .eeg-jobfill { background: var(--eeg-bad); }
+  .eeg-spin { width: 16px; height: 16px; flex: none; border-radius: 50%;
+              border: 2.5px solid var(--eeg-line); border-top-color: var(--eeg-trace);
+              animation: eeg-spin .9s linear infinite; }
+  .eeg-finished .eeg-spin, .eeg-failed .eeg-spin { animation: none; border-color: currentColor; }
+  @keyframes eeg-spin { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .eeg-spin { animation-duration: 3s; } .eeg-jobfill { transition: none; } }
   a.eeg-pdf { font-weight: 700; }
   .eeg-results { max-width: 1200px; }
   .eeg-head { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }

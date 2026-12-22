@@ -7,7 +7,7 @@ from django.utils.html import format_html, format_html_join
 from django.utils.safestring import mark_safe
 
 from Analysis.labels import IMAGES, WINDOW_TEXT, PEAK_SEARCH_MS
-from Analysis.runner import run_analysis
+from Analysis.runner import job_status, queue_analysis
 from Analysis.summary import load_summary, status_of
 from .models import Subject, Tag, Trial
 
@@ -43,6 +43,88 @@ class TagAdmin(admin.ModelAdmin):
         return obj.trials.count()
 
 
+def progress_bar(pk):
+    """Info bar pinned to the top of the trial page while its analysis runs in the
+    background: estimated finish time and a countdown, from /analysis/<pk>/status.
+    Reloads the page when the analysis is done."""
+    return format_html('''
+<div class="eeg-jobbar" id="eeg-jobbar" role="status" aria-live="polite" data-url="{}">
+  <span class="eeg-spin" aria-hidden="true"></span>
+  <span class="eeg-jobtext">Analysis of trial #{} is running in the background…</span>
+  <button type="button" class="eeg-jobclose" aria-label="Hide">×</button>
+  <span class="eeg-jobtrack"><span class="eeg-jobfill"></span></span>
+</div>
+<script>
+(function () {{
+  var bar = document.getElementById("eeg-jobbar");
+  if (!bar || bar.dataset.on) return;
+  bar.dataset.on = "1";
+  document.body.appendChild(bar);              // out of the fieldset, pinned to the viewport
+  var text = bar.querySelector(".eeg-jobtext"), fill = bar.querySelector(".eeg-jobfill");
+  var pk = {}, job = null, skew = 0, done = false, dirty = false;
+  var form = document.querySelector("#content-main form");
+  if (form) {{ form.addEventListener("input", function () {{ dirty = true; }});
+              form.addEventListener("change", function () {{ dirty = true; }}); }}
+  bar.querySelector(".eeg-jobclose").onclick = function () {{ bar.classList.add("eeg-hidden"); }};
+  function clock(t) {{
+    return new Date(t * 1000).toLocaleTimeString([], {{hour: "numeric", minute: "2-digit", second: "2-digit"}});
+  }}
+  function dur(s) {{
+    s = Math.max(Math.round(s), 0);
+    return s < 90 ? s + " s" : Math.round(s / 60) + " min";
+  }}
+  function render() {{
+    if (!job || done) return;
+    var now = Date.now() / 1000 - skew, left = job.eta - now;
+    if (job.state === "queued") {{
+      text.textContent = "Trial #" + pk + ": analysis queued behind another one — expected done around "
+        + clock(job.eta + skew) + " (about " + dur(left) + ").";
+      fill.style.width = "0%";
+      bar.classList.add("eeg-queued");
+    }} else {{
+      bar.classList.remove("eeg-queued");
+      var frac = Math.min((now - job.started_at) / job.est_s, 1);
+      if (left > 0) {{
+        text.textContent = "Analysing trial #" + pk + " — expected done around " + clock(job.eta + skew)
+          + " (about " + dur(left) + " left).";
+      }} else {{
+        text.textContent = "Analysing trial #" + pk + " — taking a little longer than expected"
+          + " (estimate was " + dur(job.est_s) + "); results will appear here when it finishes.";
+      }}
+      fill.style.width = Math.round(Math.min(frac, 0.97) * 100) + "%";
+    }}
+  }}
+  function poll() {{
+    fetch(bar.dataset.url, {{cache: "no-store"}}).then(function (r) {{ return r.json(); }})
+      .then(function (d) {{
+        if (d.active) {{
+          job = d; skew = Date.now() / 1000 - d.now; render();
+          setTimeout(poll, 3000);
+        }} else {{
+          done = true;
+          bar.classList.remove("eeg-queued", "eeg-hidden");
+          bar.classList.add(d.error ? "eeg-failed" : "eeg-finished");
+          fill.style.width = "100%";
+          text.textContent = d.error ? "Analysis of trial #" + pk + " failed — loading the error…"
+                                     : "Analysis of trial #" + pk + " is complete (" + d.status + ") — loading the results…";
+          if (dirty) {{                       // don't throw away edits in progress
+            text.textContent = text.textContent.replace(/ — loading.*$/, " — ");
+            var a = document.createElement("a");
+            a.href = window.location.href; a.textContent = "reload to see it (unsaved changes will be lost)";
+            text.appendChild(a);
+          }} else {{
+            setTimeout(function () {{ window.location.reload(); }}, 1500);
+          }}
+        }}
+      }})
+      .catch(function () {{ setTimeout(poll, 6000); }});
+  }}
+  setInterval(render, 1000);
+  poll();
+}})();
+</script>''', "/analysis/%d/status" % pk, pk, pk)
+
+
 def tag_chips(trial):
     return format_html_join(" ", '<span class="eeg-tag eeg-tag-{}" title="{}">{}</span>',
                             ((t.category, t.description, t.name) for t in trial.tags.all()))
@@ -66,8 +148,9 @@ class TrialAdmin(admin.ModelAdmin):
                                  "add by hand are kept."}),
         ("Data files", {
             "fields": ("edfFile", "layFile", "statFile", "EDFStartTime"),
-            "description": "Uploading a new EDF file runs the analysis automatically when you "
-                           "save. Results (or errors) appear at the top of the page.",
+            "description": "Uploading a new EDF file starts the analysis in the background when "
+                           "you save; a bar at the top of the page shows when it should be done, "
+                           "and the results appear here when it is.",
         }),
         ("Trial", {"fields": ("subject", "dataset", "trialTimestamp", "timestamp",
                               "javascriptVersion", "trialStyle", "delayBetweenImages",
@@ -150,7 +233,10 @@ class TrialAdmin(admin.ModelAdmin):
         if not obj.edfFile:
             return "No EDF file attached yet. Upload one below and save to run the analysis."
         s = load_summary(obj)
-        parts = [format_html('<div class="eeg-results"><div class="eeg-head">{}', status_badge(obj, s))]
+        parts = []
+        if job_status(obj.pk):
+            parts.append(progress_bar(obj.pk))
+        parts.append(format_html('<div class="eeg-results"><div class="eeg-head">{}', status_badge(obj, s)))
         if obj.analysisReport:
             parts.append(format_html(' <a class="eeg-pdf" href="{}" target="_blank">Download PDF report</a>',
                                      obj.analysisReport.url))
@@ -210,21 +296,9 @@ class TrialAdmin(admin.ModelAdmin):
             self._analyse(request, obj)
 
     def _analyse(self, request, obj):
+        """Queue the analysis in the background; the page's info bar tracks it."""
         request._eeg_analysed = True
-        ok, tail = run_analysis(obj.pk)
-        obj.refresh_from_db()
-        if not ok or obj.analysisError:
-            detail = (obj.analysisOutput or tail).strip().splitlines()
-            messages.error(request, format_html(
-                "Analysis of trial #{} failed: {}", obj.pk, detail[-1] if detail else "unknown error"))
-            return False
-        s = load_summary(obj) or {}
-        st = s.get("status", "done")
-        best = ("best %s %+.1f µV, p=%.3f" % (s["best_channel"], s["best_mean_uv"], s["best_p"])
-                if s.get("best_channel") else "no channel results")
-        msg = format_html("Analysis of trial #{} complete — {} ({}).", obj.pk, st, best)
-        (messages.success if st == "ok" else messages.warning)(request, msg)
-        return True
+        return queue_analysis(obj.pk, obj.edfFile.path)
 
     def response_change(self, request, obj):
         # after an upload, stay on the trial so the results/errors are visible
@@ -239,11 +313,17 @@ class TrialAdmin(admin.ModelAdmin):
 
     @admin.action(description="Re-run analysis (new images + PDF; old files are kept)")
     def rerun_analysis(self, request, queryset):
-        for trial in queryset.order_by("pk")[:10]:
+        queued, last = [], None
+        for trial in queryset.order_by("pk"):
             if trial.edfFile:
-                self._analyse(request, trial)
+                last = self._analyse(request, trial)
+                queued.append("#%d" % trial.pk)
             else:
                 messages.warning(request, "Trial #%d has no EDF file — skipped." % trial.pk)
-        if queryset.count() > 10:
-            messages.warning(request, "Only the first 10 selected trials were analysed (each takes "
-                                      "~15 s); run `manage.py analysis --trialId …` for more.")
+        if queued:
+            mins = max((last["eta"] - last["now"]) / 60.0, 0.1)
+            messages.info(request, "Analysis queued for %s; they run one at a time in the "
+                                   "background, all done in about %s. The Analysis column shows "
+                                   "progress (reload the page)."
+                          % (", ".join(queued), "%.0f min" % mins if mins >= 1.5
+                             else "%.0f s" % (mins * 60)))

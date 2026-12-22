@@ -160,9 +160,10 @@ def parse_timestamp(s):
 # ---------------------------------------------------------------------------
 # Photodiode alignment
 # ---------------------------------------------------------------------------
-def detect_spikes(x, fs):
-    """Spike times (ms) of the large, sharp peaks in x."""
-    lo, hi = np.median(x), np.percentile(x, 99.9)
+def detect_spikes(x, fs, pct=99.9):
+    """Spike times (ms) of the large, sharp peaks in x (threshold halfway from
+    the median to the pct-th percentile)."""
+    lo, hi = np.median(x), np.percentile(x, pct)
     if hi - lo <= 0:
         return np.array([])
     peaks, _ = ss.find_peaks(x, height=lo + 0.5 * (hi - lo), distance=int(0.2 * fs))
@@ -185,7 +186,24 @@ def match_matrix(spikes, times, offsets):
     return out
 
 
-def find_photodiode(signals, labels, fs, stim_ms, only=None):
+# If no sync is found with the normal threshold, retry with these: a few
+# seconds of huge artifact (sensor knocked or unplugged at the end) can own
+# the 99.9th percentile and lift the threshold above every real flip (#163).
+SPIKE_FALLBACK_PCTS = (99.0,)
+
+
+def find_photodiode(signals, labels, fs, stim_ms, only=None, pct=None):
+    if pct is None:
+        res = first = find_photodiode(signals, labels, fs, stim_ms, only, 99.9)
+        for p in SPIKE_FALLBACK_PCTS:
+            if res[0] is not None:
+                break
+            res = find_photodiode(signals, labels, fs, stim_ms, only, p)
+        return res if res[0] is not None else first
+    return _find_photodiode(signals, labels, fs, stim_ms, only, pct)
+
+
+def _find_photodiode(signals, labels, fs, stim_ms, only, pct):
     """
     Try every channel as the photodiode and return (best, closest); best is
     None if nothing matches the stimulus log.
@@ -207,7 +225,7 @@ def find_photodiode(signals, labels, fs, stim_ms, only=None):
     for ch, x in zip(labels, signals):
         if only and ch != only:
             continue
-        pos, neg = detect_spikes(x, fs), detect_spikes(-x, fs)
+        pos, neg = detect_spikes(x, fs, pct), detect_spikes(-x, fs, pct)
         sets = {"positive spikes": pos, "negative spikes": neg,
                 "positive and negative spikes": np.sort(np.concatenate([pos, neg]))}
         for sname, spikes in sets.items():
@@ -223,7 +241,7 @@ def find_photodiode(signals, labels, fs, stim_ms, only=None):
                 # every image beats one covering only half
                 score = gain * pmask.sum()
                 if best is None or score > best["score"] * 1.02:
-                    best = {"channel": ch, "spike_set": sname, "parity": pname,
+                    best = {"channel": ch, "spike_set": sname, "parity": pname, "pct": pct,
                             "mask": pmask, "spikes": spikes,
                             "offset": offsets[k], "match": frac[k],
                             "typical": np.median(frac), "gain": gain, "score": score}
@@ -554,7 +572,9 @@ def align(trial, signals, labels, fs, header, photodiode=None):
     info.update({
         "method": "%s on %s (%s, matched to %s; timed at the %s)"
                   % ("sync crossover" if pair else "sync", pd["channel"], pd["spike_set"],
-                     pd["parity"], "crossover of the pair" if pair else "state transition"),
+                     pd["parity"], "crossover of the pair" if pair else "state transition")
+                  + ("" if pd["pct"] == 99.9 else
+                     "; fallback spike threshold, %g%% level" % pd["pct"]),
         "ok": True, "channel": pd["channel"], "members": members, "trace": trace,
         "offset_ms": float(clock_map(0.0)), "drift_ppm": drift_ppm,
         "match": match_frac, "typical": pd["typical"],

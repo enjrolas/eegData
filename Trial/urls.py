@@ -10,4 +10,5 @@ urlpatterns = [
   path('trialData/<int:id>', views.trialData, name='trialData'),
   path('analyses', views.analyses, name='analyses'),
   path('analysis/<int:id>', views.analysis, name='analysis'),
+  path('analysis/<int:id>/status', views.analysis_status, name='analysis_status'),
 ]
